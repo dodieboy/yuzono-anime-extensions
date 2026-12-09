@@ -91,30 +91,35 @@ class ChengguoDj : AnimeHttpLegacySource() {
     private fun browseRequest(page: Int, sort: String): Request {
         val url = baseUrl.toHttpUrl().newBuilder()
             .addPathSegment("browse")
+            .apply { if (page > 1) addPathSegment("page-$page") }
             .addQueryParameter("line", "")
             .addQueryParameter("tag", "")
             .addQueryParameter("status", "")
             .addQueryParameter("sort", sort)
-        if (page > 1) url.addQueryParameter("page", page.toString())
         return GET(url.build())
     }
 
     private fun parseAnimeList(document: Document): AnimesPage {
-        val items = document.select(".card").map { card ->
+        val items = document.select("article[data-xpch=card-drama]").mapNotNull { card ->
+            val detailLink = card.selectFirst("a[href^=/drama/]") ?: return@mapNotNull null
             SAnime.create().apply {
-                setUrlWithoutDomain(card.selectFirst(".card-meta a")!!.absUrl("href"))
-                title = card.selectFirst(".card-title")!!.text()
-                thumbnail_url = card.selectFirst(".card-cover img")?.let(::imageUrl)
+                setUrlWithoutDomain(detailLink.absUrl("href"))
+                title = card.selectFirst("a[data-xpch=link]")?.attr("aria-label")
+                    ?.trim()
+                    ?.takeIf { it.isNotBlank() }
+                    ?: card.selectFirst("div.truncate")!!.text()
+                thumbnail_url = card.selectFirst("img")?.let(::imageUrl)
             }
         }
         return AnimesPage(items, document.selectFirst("a.load-more") != null)
     }
 
     private fun imageUrl(element: Element): String? = element.absUrl("data-cover-fb").ifBlank {
-        element.absUrl("src")
+        element.absUrl("src").takeUnless { it.startsWith("data:") } ?: ""
     }.ifBlank {
         element.attr("z-image-loader-url")
-    }.ifBlank { null }
+    }.takeUnless { it.startsWith("$baseUrl/static/posters/") }
+        ?.ifBlank { null }
 }
 
 @Serializable
