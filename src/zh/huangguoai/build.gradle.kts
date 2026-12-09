@@ -17,5 +17,6 @@ yuzono {
 }
 
 dependencies {
+    implementation(project(":lib:dataimage"))
     implementation(project(":lib:m3u8server"))
 }

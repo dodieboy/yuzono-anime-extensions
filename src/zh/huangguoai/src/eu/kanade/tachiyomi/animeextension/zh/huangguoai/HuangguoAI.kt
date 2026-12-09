@@ -12,6 +12,7 @@ import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
 import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.util.asJsoup
 import keiyoushi.annotation.Source
+import keiyoushi.lib.dataimage.DataImageInterceptor
 import keiyoushi.network.get
 import keiyoushi.network.post
 import keiyoushi.utils.jsonInstance
@@ -23,6 +24,7 @@ import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
+import java.io.IOException
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -40,6 +42,13 @@ private class CategoryFilter :
 private const val COVER_PLACEHOLDER = "https://huangguoai.com/static/web/images/cover-placeholder.png"
 private const val IMAGE_KEY = "f5d965df75336270"
 private const val IMAGE_IV = "97b60394abc2fbe1"
+
+// Current cover CDN, as given by the site's `imageOrigin` / `cdnDomain` config.
+private const val COVER_HOST = "pic.gwvoos.com"
+
+// WebP CDN from the site's `cdn.webp.base` config; serves `<path>.webp` without an auth_key.
+private const val WEBP_BASE = "https://new2.gwvoos.com"
+private val WEBP_SOURCE_REGEX = Regex("""\.(jpe?g|png|bmp)$""", RegexOption.IGNORE_CASE)
 
 // Fragment marker appended to encrypted cover URLs so HuangguoImageInterceptor can identify them.
 // The interceptor strips the marker before making the real network request.
@@ -78,19 +87,13 @@ private data class CdnInfo(
 )
 
 /**
- * Interceptor that decrypts HuangguoAI's encrypted cover images.
+ * Interceptor that loads and decrypts HuangguoAI's encrypted cover images.
  *
- * Only handles requests explicitly marked with the [ENCRYPTED_COVER_MARKER] fragment. HTML, API,
- * JSON, placeholder, and other image requests pass through untouched.
- *
- * For a marked request it:
- *   1. Strips the fragment marker from the URL.
- *   2. Proceeds with the cleaned request to fetch the encrypted image bytes.
- *   3. Decrypts the body with AES/CBC/NoPadding using [IMAGE_KEY] and [IMAGE_IV].
- *   4. Returns a synthetic response whose body is the decrypted image bytes with the appropriate
- *      Content-Type so Coil can render it.
- *
- * On decryption failure it returns the original response so list loading is not broken.
+ * Only handles requests marked with the [ENCRYPTED_COVER_MARKER] fragment; everything else passes
+ * through untouched. Like the site's own loader (`CryptoImageRules.webpUrl`), it first asks the
+ * WebP CDN for `[WEBP_BASE] + path + ".webp"`, which needs no expiring `auth_key`. If that fails it
+ * falls back to the signed original on [COVER_HOST], since cached pages can still name retired
+ * hosts such as pic.adjykj.com. Both are AES/CBC/NoPadding-encrypted with [IMAGE_KEY]/[IMAGE_IV].
  */
 private class HuangguoImageInterceptor : Interceptor {
     override fun intercept(chain: Interceptor.Chain): Response {
@@ -100,41 +103,58 @@ private class HuangguoImageInterceptor : Interceptor {
             return chain.proceed(request)
         }
 
-        val cleanedUrl = url.newBuilder().fragment(null).build()
-        val cleanedRequest = request.newBuilder().url(cleanedUrl).build()
-
-        return chain.proceed(cleanedRequest).use { originalResponse ->
-            val body = originalResponse.body
-            val encryptedBytes = body.bytes()
-
-            val decryptedBytes = try {
-                val cipher = Cipher.getInstance("AES/CBC/NoPadding").apply {
-                    init(
-                        Cipher.DECRYPT_MODE,
-                        SecretKeySpec(IMAGE_KEY.toByteArray(), "AES"),
-                        IvParameterSpec(IMAGE_IV.toByteArray()),
-                    )
-                }
-                cipher.doFinal(encryptedBytes)
-            } catch (e: Exception) {
-                return@use originalResponse
+        if (WEBP_SOURCE_REGEX.containsMatchIn(url.encodedPath)) {
+            val webpRequest = request.newBuilder().url("$WEBP_BASE${url.encodedPath}.webp").build()
+            val webpResponse = try {
+                chain.proceed(webpRequest)
+            } catch (_: IOException) {
+                null
             }
-
-            val path = url.encodedPath
-            val contentType = when {
-                path.endsWith(".jpg", ignoreCase = true) || path.endsWith(".jpeg", ignoreCase = true) -> "image/jpeg"
-                path.endsWith(".png", ignoreCase = true) -> "image/png"
-                path.endsWith(".webp", ignoreCase = true) -> "image/webp"
-                else -> "application/octet-stream"
-            }
-
-            originalResponse.newBuilder()
-                .removeHeader("Content-Length")
-                .removeHeader("Content-Encoding")
-                .header("Content-Type", contentType)
-                .body(decryptedBytes.toResponseBody(contentType.toMediaTypeOrNull()))
-                .build()
+            webpResponse?.let { decryptedOrNull(it) }?.let { return it }
         }
+
+        val originalUrl = url.newBuilder()
+            .fragment(null)
+            .apply { if (url.host.startsWith("pic.")) host(COVER_HOST) }
+            .build()
+        val originalResponse = chain.proceed(request.newBuilder().url(originalUrl).build())
+        if (!originalResponse.isSuccessful) return originalResponse
+        return decryptedOrNull(originalResponse)
+            ?: throw IOException("Cannot load cover image from ${originalUrl.host}")
+    }
+
+    /** Returns the decrypted image, or null (closing [response]) when there is nothing usable. */
+    private fun decryptedOrNull(response: Response): Response? = response.use {
+        if (!response.isSuccessful) return null
+        val encryptedBytes = response.body.bytes()
+        if (encryptedBytes.isEmpty() || encryptedBytes.size % 16 != 0) return null
+
+        val decryptedBytes = Cipher.getInstance("AES/CBC/NoPadding").run {
+            init(
+                Cipher.DECRYPT_MODE,
+                SecretKeySpec(IMAGE_KEY.toByteArray(), "AES"),
+                IvParameterSpec(IMAGE_IV.toByteArray()),
+            )
+            doFinal(encryptedBytes)
+        }
+        val contentType = imageType(decryptedBytes) ?: return null
+
+        response.newBuilder()
+            .removeHeader("Content-Length")
+            .removeHeader("Content-Encoding")
+            .header("Content-Type", contentType)
+            .body(decryptedBytes.toResponseBody(contentType.toMediaTypeOrNull()))
+            .build()
+    }
+
+    private fun imageType(bytes: ByteArray): String? = when {
+        bytes.size < 12 -> null
+        bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte() -> "image/jpeg"
+        bytes[0] == 0x89.toByte() && bytes[1] == 'P'.code.toByte() -> "image/png"
+        String(bytes, 0, 4, Charsets.ISO_8859_1) == "RIFF" &&
+            String(bytes, 8, 4, Charsets.ISO_8859_1) == "WEBP" -> "image/webp"
+        String(bytes, 0, 2, Charsets.ISO_8859_1) == "BM" -> "image/bmp"
+        else -> null
     }
 }
 
@@ -145,6 +165,8 @@ abstract class HuangguoAI : AnimeHttpSource() {
 
     override val client = network.client.newBuilder()
         .addInterceptor(HuangguoImageInterceptor())
+        // Covers saved by versionCode <= 2 are inline "https://127.0.0.1/?image/...;base64," URLs
+        .addInterceptor(DataImageInterceptor())
         .build()
 
     private val m3u8Integration by lazy { M3u8Integration(client) }
@@ -155,6 +177,10 @@ abstract class HuangguoAI : AnimeHttpSource() {
             title = document.selectFirst("h1")?.text().orEmpty()
             description = document.selectFirst("meta[name=description]")?.attr("content").orEmpty()
             genre = document.select(".hg-web-detail__hero a.hg-tag").joinToString { it.text() }
+            thumbnail_url = document.selectFirst(".hg-web-play__poster img[data-src]")
+                ?.absUrl("data-src")
+                ?.takeIf { it.isNotEmpty() }
+                ?.let { "$it$ENCRYPTED_COVER_MARKER" }
         }
     }
 
