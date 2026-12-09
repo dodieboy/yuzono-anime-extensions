@@ -2,25 +2,35 @@ package eu.kanade.tachiyomi.animeextension.zh.chengguodj
 
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
+import eu.kanade.tachiyomi.animesource.model.Hoster
+import eu.kanade.tachiyomi.animesource.model.Hoster.Companion.toHosterList
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
+import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
 import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.util.asJsoup
-import keiyoushi.utils.AnimeHttpLegacySource
-import keiyoushi.utils.parseAs
-import kotlinx.serialization.Serializable
+import keiyoushi.annotation.Source
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.Interceptor
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
-import org.jsoup.nodes.Document
-import org.jsoup.nodes.Element
+import okhttp3.ResponseBody.Companion.asResponseBody
+import okio.buffer
+import okio.cipherSource
+import javax.crypto.Cipher
+import javax.crypto.spec.IvParameterSpec
+import javax.crypto.spec.SecretKeySpec
 
-class ChengguoDj : AnimeHttpLegacySource() {
-    override val baseUrl = "https://chengguodj.com"
-    override val name = "橙果短剧"
-    override val lang = "zh"
+@Source
+abstract class ChengguoDj : AnimeHttpSource() {
     override val supportsLatest = true
+
+    override val client: OkHttpClient = network.client.newBuilder()
+        .addInterceptor(::coverDecryptInterceptor)
+        .build()
 
     override fun headersBuilder() = super.headersBuilder()
         .add("Referer", "$baseUrl/")
@@ -28,11 +38,11 @@ class ChengguoDj : AnimeHttpLegacySource() {
 
     override fun popularAnimeRequest(page: Int) = browseRequest(page, "hot")
 
-    override fun popularAnimeParse(response: Response) = parseAnimeList(response.asJsoup())
+    override fun popularAnimeParse(response: Response) = parseBrowse(response)
 
     override fun latestUpdatesRequest(page: Int) = browseRequest(page, "new")
 
-    override fun latestUpdatesParse(response: Response) = parseAnimeList(response.asJsoup())
+    override fun latestUpdatesParse(response: Response) = parseBrowse(response)
 
     override fun searchAnimeRequest(
         page: Int,
@@ -41,51 +51,29 @@ class ChengguoDj : AnimeHttpLegacySource() {
     ): Request {
         val url = baseUrl.toHttpUrl().newBuilder()
             .addPathSegment("search")
-            .addQueryParameter("q", query)
-        if (page > 1) url.addQueryParameter("page", page.toString())
-        return GET(url.build())
+            .addPathSegment(query)
+            .apply { if (page > 1) addPathSegment("page-$page") }
+        return GET(url.build(), headers)
     }
 
-    override fun searchAnimeParse(response: Response) = parseAnimeList(response.asJsoup())
-
-    override fun animeDetailsParse(response: Response) = response.asJsoup().let { document ->
-        SAnime.create().apply {
-            title = document.selectFirst(".detail-info .page-h1")!!.text()
-            thumbnail_url = document.selectFirst(".detail-cover img")?.let(::imageUrl)
-            genre = document.select(".detail-tags a").joinToString { it.text() }
-            description = document.selectFirst(".detail-intro")?.text()
-            status = if (document.selectFirst(".detail-meta")?.text()?.contains("连载中") == true) {
-                SAnime.ONGOING
-            } else {
-                SAnime.COMPLETED
-            }
-        }
+    override fun searchAnimeParse(response: Response): AnimesPage {
+        val data = response.asJsoup().nuxtData<SearchData>("dramas")
+        return AnimesPage(data.dramas.map { it.toSAnime() }, data.pagination.hasMore)
     }
+
+    override fun animeDetailsParse(response: Response): SAnime = response.asJsoup().nuxtData<DetailData>("episodes").toSAnime()
 
     override fun episodeListParse(response: Response): List<SEpisode> = response.asJsoup()
-        .select(".ep-grid .ep-link")
-        .map { element ->
-            SEpisode.create().apply {
-                setUrlWithoutDomain(element.absUrl("href"))
-                name = "第 ${element.text()} 集"
-                episode_number = element.text().toFloatOrNull() ?: 0F
-            }
-        }
+        .nuxtData<DetailData>("episodes")
+        .episodes
+        .map { it.toSEpisode() }
         .reversed()
 
-    override fun videoListRequest(episode: SEpisode) = GET(baseUrl + episode.url)
+    override fun seasonListParse(response: Response): List<SAnime> = throw UnsupportedOperationException()
 
-    override fun videoListParse(response: Response): List<Video> {
-        val script = response.asJsoup()
-            .selectFirst("script:containsData(window.HG_PLAY)")
-            ?.data()
-            ?: return emptyList()
-        val player = script.substringAfter("window.HG_PLAY = ").substringBeforeLast(';').parseAs<PlayerData>()
-        val episodeNumber = response.request.url.pathSegments.lastOrNull()?.toIntOrNull()
-        val episode = player.episodes.firstOrNull { it.n == episodeNumber } ?: return emptyList()
-        return episode.hls?.let { url ->
-            listOf(Video(videoUrl = url, videoTitle = "橙果短剧"))
-        } ?: emptyList()
+    override fun hosterListParse(response: Response): List<Hoster> {
+        val media = response.asJsoup().nuxtData<PlayData>("media").media
+        return listOf(Video(videoUrl = media.sourceUrl, videoTitle = name, headers = headers)).toHosterList()
     }
 
     private fun browseRequest(page: Int, sort: String): Request {
@@ -96,39 +84,32 @@ class ChengguoDj : AnimeHttpLegacySource() {
             .addQueryParameter("tag", "")
             .addQueryParameter("status", "")
             .addQueryParameter("sort", sort)
-        return GET(url.build())
+        return GET(url.build(), headers)
     }
 
-    private fun parseAnimeList(document: Document): AnimesPage {
-        val items = document.select("article[data-xpch=card-drama]").mapNotNull { card ->
-            val detailLink = card.selectFirst("a[href^=/drama/]") ?: return@mapNotNull null
-            SAnime.create().apply {
-                setUrlWithoutDomain(detailLink.absUrl("href"))
-                title = card.selectFirst("a[data-xpch=link]")?.attr("aria-label")
-                    ?.trim()
-                    ?.takeIf { it.isNotBlank() }
-                    ?: card.selectFirst("div.truncate")!!.text()
-                thumbnail_url = card.selectFirst("img")?.let(::imageUrl)
-            }
+    private fun parseBrowse(response: Response): AnimesPage {
+        val data = response.asJsoup().nuxtData<BrowseData>("items")
+        return AnimesPage(data.items.map { it.toSAnime() }, data.pagination.page < data.pagination.totalPages)
+    }
+
+    private fun coverDecryptInterceptor(chain: Interceptor.Chain): Response {
+        val response = chain.proceed(chain.request())
+        val extension = response.request.url.pathSegments.last().substringAfterLast('.', "").lowercase()
+        val body = response.body
+        if (extension !in IMAGE_TYPES || body.contentType()?.type == "image") return response
+
+        val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding").apply {
+            init(Cipher.DECRYPT_MODE, SecretKeySpec(MEDIA_KEY, "AES"), IvParameterSpec(MEDIA_IV))
         }
-        return AnimesPage(items, document.selectFirst("a.load-more") != null)
+        val decrypted = body.source().cipherSource(cipher).buffer()
+        return response.newBuilder()
+            .body(decrypted.asResponseBody("image/${IMAGE_TYPES.getValue(extension)}".toMediaType()))
+            .build()
     }
 
-    private fun imageUrl(element: Element): String? = element.absUrl("data-cover-fb").ifBlank {
-        element.absUrl("src").takeUnless { it.startsWith("data:") } ?: ""
-    }.ifBlank {
-        element.attr("z-image-loader-url")
-    }.takeUnless { it.startsWith("$baseUrl/static/posters/") }
-        ?.ifBlank { null }
+    companion object {
+        private val MEDIA_KEY = "f5d965df75336270".toByteArray()
+        private val MEDIA_IV = "97b60394abc2fbe1".toByteArray()
+        private val IMAGE_TYPES = mapOf("jpg" to "jpeg", "jpeg" to "jpeg", "png" to "png", "webp" to "webp", "gif" to "gif")
+    }
 }
-
-@Serializable
-private class PlayerData(
-    val episodes: List<PlayerEpisode>,
-)
-
-@Serializable
-private class PlayerEpisode(
-    val n: Int,
-    val hls: String? = null,
-)
