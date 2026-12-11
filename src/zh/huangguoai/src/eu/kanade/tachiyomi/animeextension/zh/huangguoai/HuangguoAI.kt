@@ -24,6 +24,7 @@ import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
+import org.jsoup.nodes.Document
 import java.io.IOException
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
@@ -43,11 +44,8 @@ private const val COVER_PLACEHOLDER = "https://huangguoai.com/static/web/images/
 private const val IMAGE_KEY = "f5d965df75336270"
 private const val IMAGE_IV = "97b60394abc2fbe1"
 
-// Current cover CDN, as given by the site's `imageOrigin` / `cdnDomain` config.
-private const val COVER_HOST = "pic.gwvoos.com"
-
-// WebP CDN from the site's `cdn.webp.base` config; serves `<path>.webp` without an auth_key.
-private const val WEBP_BASE = "https://new2.gwvoos.com"
+// The WebP CDN (`cdn.webp.base` in the page config) serves `<path>.webp` without an auth_key.
+private val WEBP_BASE_REGEX = Regex(""""webp":\{"enabled":true,"base":"([^"]+)"""")
 private val WEBP_SOURCE_REGEX = Regex("""\.(jpe?g|png|bmp)$""", RegexOption.IGNORE_CASE)
 
 // Fragment marker appended to encrypted cover URLs so HuangguoImageInterceptor can identify them.
@@ -91,11 +89,10 @@ private data class CdnInfo(
  *
  * Only handles requests marked with the [ENCRYPTED_COVER_MARKER] fragment; everything else passes
  * through untouched. Like the site's own loader (`CryptoImageRules.webpUrl`), it first asks the
- * WebP CDN for `[WEBP_BASE] + path + ".webp"`, which needs no expiring `auth_key`. If that fails it
- * falls back to the signed original on [COVER_HOST], since cached pages can still name retired
- * hosts such as pic.adjykj.com. Both are AES/CBC/NoPadding-encrypted with [IMAGE_KEY]/[IMAGE_IV].
+ * WebP CDN for `base + path + ".webp"`, which needs no expiring `auth_key`. If that fails it
+ * falls back to the signed original URL as scraped. Both are AES/CBC/NoPadding-encrypted with [IMAGE_KEY]/[IMAGE_IV].
  */
-private class HuangguoImageInterceptor : Interceptor {
+private class HuangguoImageInterceptor(private val webpBase: () -> String?) : Interceptor {
     override fun intercept(chain: Interceptor.Chain): Response {
         val request = chain.request()
         val url = request.url
@@ -104,7 +101,9 @@ private class HuangguoImageInterceptor : Interceptor {
         }
 
         if (WEBP_SOURCE_REGEX.containsMatchIn(url.encodedPath)) {
-            val webpRequest = request.newBuilder().url("$WEBP_BASE${url.encodedPath}.webp").build()
+            // Prefer the base advertised by the site; otherwise mirror the cover host (pic.X -> new2.X).
+            val base = webpBase() ?: "https://new2.${url.host.substringAfter("pic.")}"
+            val webpRequest = request.newBuilder().url("$base${url.encodedPath}.webp").build()
             val webpResponse = try {
                 chain.proceed(webpRequest)
             } catch (_: IOException) {
@@ -113,10 +112,7 @@ private class HuangguoImageInterceptor : Interceptor {
             webpResponse?.let { decryptedOrNull(it) }?.let { return it }
         }
 
-        val originalUrl = url.newBuilder()
-            .fragment(null)
-            .apply { if (url.host.startsWith("pic.")) host(COVER_HOST) }
-            .build()
+        val originalUrl = url.newBuilder().fragment(null).build()
         val originalResponse = chain.proceed(request.newBuilder().url(originalUrl).build())
         if (!originalResponse.isSuccessful) return originalResponse
         return decryptedOrNull(originalResponse)
@@ -163,8 +159,15 @@ abstract class HuangguoAI : AnimeHttpSource() {
 
     override val supportsLatest = true
 
+    @Volatile
+    private var webpBase: String? = null
+
+    private fun Document.rememberWebpBase() {
+        WEBP_BASE_REGEX.find(html())?.groupValues?.get(1)?.let { webpBase = it }
+    }
+
     override val client = network.client.newBuilder()
-        .addInterceptor(HuangguoImageInterceptor())
+        .addInterceptor(HuangguoImageInterceptor { webpBase })
         // Covers saved by versionCode <= 2 are inline "https://127.0.0.1/?image/...;base64," URLs
         .addInterceptor(DataImageInterceptor())
         .build()
@@ -172,7 +175,7 @@ abstract class HuangguoAI : AnimeHttpSource() {
     private val m3u8Integration by lazy { M3u8Integration(client) }
 
     override fun animeDetailsParse(response: Response): SAnime {
-        val document = response.asJsoup()
+        val document = response.asJsoup().also { it.rememberWebpBase() }
         return SAnime.create().apply {
             title = document.selectFirst("h1")?.text().orEmpty()
             description = document.selectFirst("meta[name=description]")?.attr("content").orEmpty()
@@ -407,7 +410,7 @@ abstract class HuangguoAI : AnimeHttpSource() {
     }
 
     private fun parseAnimeList(response: Response): AnimesPage {
-        val document = response.asJsoup()
+        val document = response.asJsoup().also { it.rememberWebpBase() }
         val items = document.select(".hg-list-page .hg-drama-card").mapNotNull { card ->
             val link = card.selectFirst("a.hg-drama-card__cover-link") ?: return@mapNotNull null
             SAnime.create().apply {
