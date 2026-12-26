@@ -6,13 +6,13 @@ plugins {
 
 yuzono {
     name = "Animerco"
-    versionCode = 61
+    versionCode = 69
     contentWarning = ContentWarning.SAFE
-    libVersion = "14"
+    libVersion = "16"
 
     source {
         lang = "ar"
-        baseUrl = "https://zeta.animerco.org"
+        baseUrl = "https://jet.animerco.org"
     }
 }
 
@@ -21,6 +21,7 @@ dependencies {
     implementation(project(":lib:gdriveplayerextractor"))
     implementation(project(":lib:streamtapeextractor"))
     implementation(project(":lib:doodextractor"))
+    implementation(project(":lib:foursharedextractor"))
     implementation(project(":lib:vidbomextractor"))
     implementation(project(":lib:mp4uploadextractor"))
     implementation(project(":lib:streamwishextractor"))
