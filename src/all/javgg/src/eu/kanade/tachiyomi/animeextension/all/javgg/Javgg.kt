@@ -10,26 +10,35 @@ import aniyomi.lib.vidhideextractor.VidHideStreamInterceptor
 import aniyomi.lib.voeextractor.VoeExtractor
 import aniyomi.lib.youruploadextractor.YourUploadExtractor
 import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
+import eu.kanade.tachiyomi.animesource.model.AnimeFilter
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
 import eu.kanade.tachiyomi.animesource.model.Hoster
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
-import eu.kanade.tachiyomi.network.GET
-import eu.kanade.tachiyomi.network.await
 import eu.kanade.tachiyomi.util.asJsoup
 import keiyoushi.annotation.Source
 import keiyoushi.network.get
+import keiyoushi.network.post
 import keiyoushi.source.AniSource
 import keiyoushi.source.model.SAnimeUpdate
+import keiyoushi.utils.firstInstanceOrNull
 import keiyoushi.utils.getPreferencesLazy
+import keiyoushi.utils.parseAs
+import keiyoushi.utils.tryParse
 import keiyoushi.utils.useAsJsoup
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import okhttp3.FormBody
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Response
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
+import java.text.SimpleDateFormat
+import java.util.Locale
 
 @Source
 abstract class Javgg :
@@ -66,11 +75,21 @@ abstract class Javgg :
             "FileLions",
             "TurboPlay",
         )
+        private val PART_REGEX = Regex("""Part\s*(\d+)""", RegexOption.IGNORE_CASE)
+        private val RESOLUTION_REGEX = Regex("""(\d+)p""")
+
+        private val WHITESPACE_REGEX = Regex("\\s+")
+        private val SPECIAL_CHARACTERS_REGEX =
+            Regex("([-!~#$%^&*+_|/\\\\,?:;'“”‘’\"<>(){}\\[\\]。・～：—！？、―«»《》〘〙【】「」｜]|\\s-|-\\s|\\s\\.|\\.\\s)")
+        private val NUMBER_ONLY_REGEX = Regex("^\\d+$")
     }
+
+    // Per instance: SimpleDateFormat isn't thread-safe.
+    private val dateFormat = SimpleDateFormat("MMM. dd,yyyy", Locale.ENGLISH)
 
     private fun detailsParse(document: Document): SAnime = SAnime.create().apply {
         status = SAnime.COMPLETED
-        description = document.selectFirst("#cover h1")?.text()
+        description = document.select("#cover p").joinToString { it.text() }
         document.select("#cover .jav-meta-row").forEach { row ->
             val tags = row.select(".taglist a").joinToString { it.text() }.ifEmpty { return@forEach }
             when (row.selectFirst(".owye2")?.text()) {
@@ -81,7 +100,7 @@ abstract class Javgg :
         }
     }
 
-    override suspend fun getPopularAnime(page: Int): AnimesPage = client.newCall(GET("$baseUrl/trending/page/$page", headers)).await().use(::popularParse)
+    override suspend fun getPopularAnime(page: Int): AnimesPage = client.get("$baseUrl/trending/page/$page").use(::popularParse)
 
     private fun popularParse(response: Response): AnimesPage {
         val document = response.asJsoup()
@@ -97,46 +116,68 @@ abstract class Javgg :
         return AnimesPage(animeList, nextPage)
     }
 
-    override suspend fun getLatestUpdates(page: Int): AnimesPage = client.newCall(GET("$baseUrl/new-post/page/$page", headers)).await().use(::popularParse)
+    override suspend fun getLatestUpdates(page: Int): AnimesPage = client.get("$baseUrl/new-post/page/$page").use(::popularParse)
 
     override suspend fun getSearchAnime(page: Int, query: String, filters: AnimeFilterList): AnimesPage {
+        val tag = filters.firstInstanceOrNull<TagSelect>()?.selectedSlug()
+        if (tag != null) {
+            return client.get("$baseUrl/tag/$tag/page/$page/").use(::searchParse)
+        }
+
         if (query.isBlank()) return getPopularAnime(page)
         val url = "$baseUrl/jav/page/$page".toHttpUrl().newBuilder()
             .addQueryParameter("s", query)
             .build()
-        return client.newCall(GET(url, headers)).await().use(::searchParse)
+        return client.get(url).use(::searchParse)
+    }
+
+    override fun getFilterList(): AnimeFilterList = AnimeFilterList(TagSelect())
+
+    private class TagSelect : AnimeFilter.Select<String>("Tags", TAGS.map { it.first }.toTypedArray()) {
+        fun selectedSlug(): String? = TAGS[state].second.takeIf { it.isNotEmpty() }
+
+        companion object {
+            private val TAGS = listOf(
+                "All" to "",
+                "Chinese Subtitle" to "chinese-subtitle",
+                "Chinese Porn" to "chinese-porn",
+                "English Subtitle" to "english-subtitle",
+                "LTX Demosaic" to "ltx-demosaic",
+                "HD Uncensored" to "hd-uncensored",
+                "Censored" to "censored",
+                "Decensored" to "decensored",
+                "Reduce Mosaic" to "reduce-mosaic",
+                "Uncensored" to "uncensored",
+                "Uncensored Leak" to "uncensored-leak",
+            )
+        }
     }
 
     private fun searchParse(response: Response): AnimesPage {
         val document = response.asJsoup()
-        val elements = document.select(".result-item article")
+        val elements = document.select(".result-item article").ifEmpty {
+            document.select("article[id*=post-]")
+        }
         val nextPage = document.select("#nextpagination").any()
         val animeList = elements.map { element ->
             SAnime.create().apply {
                 setUrlWithoutDomain(element.selectFirst("a")!!.attr("abs:href"))
-                title = element.selectFirst(".details .title")!!.text()
-                thumbnail_url = element.selectFirst(".image img")?.imageUrl()
+                title = element.selectFirst(".data h3 a, .details .title")!!.text()
+                thumbnail_url = element.selectFirst(".poster img, .image img")?.imageUrl()
             }
         }
         return AnimesPage(animeList, nextPage)
     }
 
-    override fun String.stripKeywordForRelatedAnimes(): List<String> {
-        val regexWhitespace = Regex("\\s+")
-        val regexSpecialCharacters =
-            Regex("([-!~#$%^&*+_|/\\\\,?:;'“”‘’\"<>(){}\\[\\]。・～：—！？、―«»《》〘〙【】「」｜]|\\s-|-\\s|\\s\\.|\\.\\s)")
-        val regexNumberOnly = Regex("^\\d+$")
-
-        return replace(regexSpecialCharacters, " ")
-            .split(regexWhitespace)
-            .map {
-                // remove number only
-                it.replace(regexNumberOnly, "")
-                    .lowercase()
-            }
-            // exclude single character
-            .filter { it.length > 1 }
-    }
+    override fun String.stripKeywordForRelatedAnimes(): List<String> = replace(SPECIAL_CHARACTERS_REGEX, " ")
+        .split(WHITESPACE_REGEX)
+        .map {
+            // remove number only
+            it.replace(NUMBER_ONLY_REGEX, "")
+                .lowercase()
+        }
+        // exclude single character
+        .filter { it.length > 1 }
 
     override suspend fun fetchAnimeUpdate(
         anime: SAnime,
@@ -145,40 +186,82 @@ abstract class Javgg :
         fetchEpisodes: Boolean,
     ): SAnimeUpdate {
         if (!fetchDetails && !fetchEpisodes) return SAnimeUpdate(anime, episodes)
-        val document = client.get(baseUrl + anime.url, headers).useAsJsoup()
+        val document = client.get(baseUrl + anime.url).useAsJsoup()
         return SAnimeUpdate(
             anime = if (fetchDetails) detailsParse(document).apply { url = anime.url } else anime,
-            episodes = if (fetchEpisodes) episodesParse(document) else episodes,
+            episodes = if (fetchEpisodes) episodesParse(document, anime.url) else episodes,
         )
     }
 
-    private fun episodesParse(document: Document): List<SEpisode> {
-        if (document.selectFirst(".dooplay_player_option") == null) return emptyList()
-        return listOf(
-            SEpisode.create().apply {
-                name = "Episode 1"
-                episode_number = 1F
-                setUrlWithoutDomain(document.location())
-            },
-        )
+    private fun episodesParse(document: Document, animeUrl: String): List<SEpisode> {
+        val options = document.select(".dooplay_player_option")
+        if (options.isEmpty()) return emptyList()
+
+        val date = dateFormat.tryParse(document.selectFirst(".extra span.date")?.text())
+        val partCount = partNumber(options.last()?.selectFirst("span.title")?.text())
+
+        if (partCount != null && partCount > 1) {
+            return (1..partCount).map { idx -> createEpisode("$animeUrl#$idx", idx, date) }
+        }
+        return listOf(createEpisode(animeUrl, 1, date))
+    }
+
+    private fun partNumber(title: String?): Int? = title?.let { PART_REGEX.find(it) }?.groupValues?.get(1)?.toIntOrNull()
+
+    private fun createEpisode(episodeUrl: String, number: Int, date: Long) = SEpisode.create().apply {
+        name = "Episode $number"
+        episode_number = number.toFloat()
+        url = episodeUrl
+        date_upload = date
     }
 
     override suspend fun fetchHosterList(episode: SEpisode): List<Hoster> {
-        val document = client.get(baseUrl + episode.url, headers).useAsJsoup()
-        return document.select(".dooplay_player_option").mapNotNull { option ->
-            val numOpt = option.attr("data-nume").ifEmpty { return@mapNotNull null }
-            val iframe = document.selectFirst("#source-player-$numOpt iframe") ?: return@mapNotNull null
-            val embedUrl = iframe.absUrl("src").ifEmpty { iframe.absUrl("data-src") }
-                .ifEmpty { return@mapNotNull null }
-            val rawServer = option.selectFirst(".server")?.attr("data-text").orEmpty()
-            val server = serverName(embedUrl, rawServer) ?: return@mapNotNull null
-            val part = option.selectFirst(".title")?.text().orEmpty()
-            Hoster(
-                hosterUrl = embedUrl,
-                hosterName = if (part.isNotEmpty() && !part.equals("Server", true)) "$server - $part" else server,
-                internalData = server,
-            )
+        val pageUrl = baseUrl + episode.url.substringBefore('#')
+        // Multi-part episodes are stored as "<url>#<part>"; single episodes have no fragment.
+        val part = episode.url.substringAfter('#', "").toIntOrNull()
+        val document = client.get(pageUrl).useAsJsoup()
+        return coroutineScope {
+            // The document is only read here; just the AJAX requests run concurrently.
+            document.select(".dooplay_player_option").mapNotNull { option ->
+                val title = option.selectFirst(".title")?.text().orEmpty()
+                if (part != null && partNumber(title) != part) return@mapNotNull null
+                val nume = option.attr("data-nume").ifEmpty { return@mapNotNull null }
+                val rawServer = option.selectFirst(".server")?.attr("data-text").orEmpty()
+                val inlineUrl = document.selectFirst("#source-player-$nume iframe")
+                    ?.let { it.absUrl("src").ifEmpty { it.absUrl("data-src") } }
+                    ?.ifEmpty { null }
+                // Skip the AJAX request for players no extractor handles (f4scom, dood, ...)
+                if (inlineUrl == null && labelServer(rawServer.lowercase()) == null) return@mapNotNull null
+                val post = option.attr("data-post")
+                val type = option.attr("data-type")
+                async {
+                    val embedUrl = inlineUrl ?: fetchEmbedUrl(post, nume, type, pageUrl) ?: return@async null
+                    val server = serverName(embedUrl, rawServer) ?: return@async null
+                    Hoster(
+                        hosterUrl = embedUrl,
+                        hosterName = if (part == null && title.isNotEmpty() && !title.equals("Server", true)) "$server - $title" else server,
+                        internalData = server,
+                    )
+                }
+            }.awaitAll().filterNotNull()
         }.sortHosters()
+    }
+
+    // Only the first part's players are inlined in the page; the rest load through DooPlay's AJAX endpoint.
+    private suspend fun fetchEmbedUrl(post: String, nume: String, type: String, referer: String): String? {
+        val ajaxHeaders = headers.newBuilder()
+            .set("Referer", referer)
+            .set("X-Requested-With", "XMLHttpRequest")
+            .build()
+        val body = FormBody.Builder()
+            .add("action", "doo_player_ajax")
+            .add("post", post)
+            .add("nume", nume)
+            .add("type", type)
+            .build()
+        return runCatching {
+            client.post("$baseUrl/wp-admin/admin-ajax.php", ajaxHeaders, body).parseAs<PlayerDto>().embedUrl
+        }.getOrNull()?.ifEmpty { null }
     }
 
     // The embed host decides; the option's label only names hosts it doesn't know (vidjavgg.xyz, abjav.xyz).
@@ -249,7 +332,7 @@ abstract class Javgg :
     }
 
     private suspend fun extractTurboPlay(url: String, name: String): List<Video> {
-        val turboDocument = client.get(url, headers).useAsJsoup()
+        val turboDocument = client.get(url).useAsJsoup()
         val masterUrl = turboDocument.selectFirst("#video_player")?.absUrl("data-hash")
             ?.ifEmpty { null }
             ?: return emptyList()
@@ -282,7 +365,7 @@ abstract class Javgg :
             // Ties keep the extractor's order, which puts the faster VidHide streams first
             compareByDescending<Video> { it.videoTitle.contains(server, true) }
                 .thenByDescending { it.videoTitle.contains(quality) }
-                .thenByDescending { Regex("""(\d+)p""").find(it.videoTitle)?.groupValues?.get(1)?.toIntOrNull() ?: 0 },
+                .thenByDescending { RESOLUTION_REGEX.find(it.videoTitle)?.groupValues?.get(1)?.toIntOrNull() ?: 0 },
         )
     }
 
@@ -298,13 +381,6 @@ abstract class Javgg :
             entryValues = SERVER_LIST
             setDefaultValue(PREF_SERVER_DEFAULT)
             summary = "%s"
-
-            setOnPreferenceChangeListener { _, newValue ->
-                val selected = newValue as String
-                val index = findIndexOfValue(selected)
-                val entry = entryValues[index] as String
-                preferences.edit().putString(key, entry).commit()
-            }
         }.also(screen::addPreference)
 
         ListPreference(screen.context).apply {
@@ -314,13 +390,6 @@ abstract class Javgg :
             entryValues = QUALITY_LIST
             setDefaultValue(PREF_QUALITY_DEFAULT)
             summary = "%s"
-
-            setOnPreferenceChangeListener { _, newValue ->
-                val selected = newValue as String
-                val index = findIndexOfValue(selected)
-                val entry = entryValues[index] as String
-                preferences.edit().putString(key, entry).commit()
-            }
         }.also(screen::addPreference)
     }
 }
